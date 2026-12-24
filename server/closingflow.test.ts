@@ -253,6 +253,59 @@ test('a working agent hears it, is stopped when it does not end in time, and goe
   runner.stop(t.id);
 });
 
+test('a Stop by the person during the closing wait keeps the chat stopped on the server', async () => {
+  agent.stopMacAgent();
+  await until('offline', () => !mc.macConnected('ann'));
+  agent.startMacAgent();
+  await until('back', () => mc.macCanSpawn('ann'));
+  await until('closing mark cleared on connect', () => !closingFlag());
+  const t = newTask('Long job');
+  store.updateTask(t.id, { place: 'my-mac' });
+  void say(t.id, t.prompt);
+  await until('working on the computer', () => runner.isRunning(t.id));
+  const p = runner.closeComputer('ann');
+  await until('closing note sent', () => store.getEvents(t.id).some((e) => e.kind === 'user' && e.by === 'system' && /is closing the computer now/.test(e.text)));
+  runner.stop(t.id);
+  const res = await p;
+  assert.equal(res.find((r) => r.taskId === t.id)?.stopped, false, 'the person stopped it, not the move');
+  assert.equal(store.getTask(t.id)?.place, undefined, 'moved to the server');
+  assert.equal(runner.isRunning(t.id), false, 'not started on the server');
+  assert.equal(store.getTask(t.id)?.status, 'input');
+  assert.equal(store.getTask(t.id)?.pending, 'stopped');
+  const evs = store.getEvents(t.id);
+  assert.ok(evs.some((e) => e.kind === 'activity' && e.text === 'Stopped'), 'a Stopped row');
+  assert.ok(!texts(t.id).some((x) => /closed the computer, so this chat moved to/.test(x)), 'no continue note');
+  assert.equal((store.getTask(t.id)?.unread ?? []).length, 0, 'the closing note does not wait as a queued message');
+});
+
+test('a message sent after a Stop during the closing wait starts on the server', async () => {
+  fs.writeFileSync(path.join(onMac, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsleep 2\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(onMac, 'a.txt'), `stop ${Date.now()}\n`);
+  agent.stopMacAgent();
+  await until('offline', () => !mc.macConnected('ann'));
+  agent.startMacAgent();
+  await until('back', () => mc.macCanSpawn('ann'));
+  await until('closing mark cleared on connect', () => !closingFlag());
+  const t = newTask('Long job');
+  store.updateTask(t.id, { place: 'my-mac' });
+  void say(t.id, t.prompt);
+  await until('working on the computer', () => runner.isRunning(t.id));
+  const p = runner.closeComputer('ann');
+  await until('closing note sent', () => store.getEvents(t.id).some((e) => e.kind === 'user' && e.by === 'system' && /is closing the computer now/.test(e.text)));
+  runner.stop(t.id);
+  await until('stopped on the computer', () => !runner.isRunning(t.id));
+  await say(t.id, 'go on with the next step');
+  await p;
+  fs.rmSync(path.join(onMac, '.git', 'hooks', 'pre-push'));
+  assert.equal(store.getTask(t.id)?.place, undefined, 'moved to the server');
+  assert.ok(!texts(t.id).some((x) => /closed the computer, so this chat moved to/.test(x)), 'no continue note');
+  assert.ok(store.getEvents(t.id).some((e) => e.kind === 'activity' && e.text === 'Stopped'), 'a Stopped row');
+  assert.ok(texts(t.id).includes('go on with the next step'), 'the message is in the chat');
+  await until('the message ran on the server', () => store.getEvents(t.id).some((e) => e.kind === 'error' || (e.kind === 'status' && /account|Claude/.test(e.text) && e.at > Date.now() - 5000)));
+  assert.ok(!(store.getTask(t.id)?.unread ?? []).some((m) => /is closing the computer now/.test(m.text)), 'the closing note is not queued');
+  runner.stop(t.id);
+});
+
 test('a chat that waits for the computer goes on at once when the person moves it to the server', async () => {
   agent.stopMacAgent();
   await until('offline', () => !mc.macConnected('ann'));
