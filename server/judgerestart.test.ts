@@ -32,6 +32,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line);
   if (m.type === 'control_request' && m.request?.subtype === 'initialize') {
     out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { commands: [], models: [], account: {}, output_style: 'default', available_output_styles: [] } } });
+  } else if (m.type === 'control_request' && m.request?.subtype === 'rewind_files') {
+    // The preview (dry_run) still works; the real restore fails, as when the checkpoint vanished between the two calls.
+    const fail = fs.existsSync(L + '/rewind-fail') && m.request?.dry_run !== true;
+    out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: fail ? { canRewind: false, error: 'No checkpoint for this message.' } : { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 } } });
   } else if (m.type === 'control_request') {
     out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: {} } });
   } else if (m.type === 'user' && !started) {
@@ -358,6 +362,75 @@ test('manual stops (before and during drain), open approvals, and non-judge cuts
     const cut = store.getTask(ids.nonJudgeCut);
     assert.equal(cut.status, 'input', 'non-judge cut waits for the person');
     assert.equal(cut.pending, 'reply');
+    process.exit(0);
+  `);
+});
+
+test('a failed code rewind during the stop-check does not leave the chat on Working', () => {
+  resetData();
+  fs.writeFileSync(path.join(log, 'judge-mode'), 'hang');
+  fs.writeFileSync(path.join(log, 'rewind-fail'), '');
+  runChild(`
+    import fs from 'node:fs';
+    import assert from 'node:assert/strict';
+    import { until } from './server/testuntil.ts';
+    import * as store from './server/store.ts';
+    import { send, rewind, isRunning } from './server/runner.ts';
+
+    const L = ${JSON.stringify(log)};
+    const judgeUnits = () => fs.readdirSync(L).filter((f) => f.startsWith('td-judge-') && f.endsWith('.events'));
+    const task = store.createTask({ prompt: 'p', cwd: ${JSON.stringify(work)}, model: 'opus', owner: 'sam', createdBy: { kind: 'person', person: 'sam' } });
+    void send(task.id, 'do step 1 and run tests', 'continue', 'person', undefined, { person: 'sam' });
+    await until('judge starts', () => judgeUnits().length === 1, 8000);
+    assert.equal(typeof store.getTask(task.id)?.judgingStop, 'number');
+    const msg = store.getEvents(task.id).find((e) => e.kind === 'user' && e.text.includes('do step 1'));
+    assert.ok(msg && msg.kind === 'user' && msg.uuid && msg.queued !== true, 'the message has its checkpoint uuid');
+    assert.ok(store.getTask(task.id)?.sessionId, 'the session started');
+
+    // Rewind -> Restore code on that message: the preview (dry_run) works, then the real restore has no checkpoint
+    // (canRewind false), as when the checkpoint vanished between the two; the rewind fails.
+    let error = '';
+    await rewind(task.id, msg.id, { conversation: false, code: true }).catch((e) => { error = e.message; });
+    assert.match(error, /No checkpoint for this message/);
+
+    await until('stop-check finished', () => store.getTask(task.id)?.judgingStop === undefined, 9000);
+    const now = store.getTask(task.id);
+    assert.ok(now);
+    assert.equal(now.status, 'input', 'the chat waits in Needs you after the check');
+    assert.equal(now.pending, 'reply');
+    assert.equal(isRunning(task.id), false);
+    process.exit(0);
+  `);
+});
+
+test('a code rewind that works during the stop-check ends it with the restored chat', () => {
+  resetData();
+  fs.writeFileSync(path.join(log, 'judge-mode'), 'hang');
+  runChild(`
+    import fs from 'node:fs';
+    import assert from 'node:assert/strict';
+    import { until } from './server/testuntil.ts';
+    import * as store from './server/store.ts';
+    import { send, rewind, isRunning } from './server/runner.ts';
+
+    const L = ${JSON.stringify(log)};
+    const judgeUnits = () => fs.readdirSync(L).filter((f) => f.startsWith('td-judge-') && f.endsWith('.events'));
+    const task = store.createTask({ prompt: 'p', cwd: ${JSON.stringify(work)}, model: 'opus', owner: 'sam', createdBy: { kind: 'person', person: 'sam' } });
+    void send(task.id, 'do step 1 and run tests', 'continue', 'person', undefined, { person: 'sam' });
+    await until('judge starts', () => judgeUnits().length === 1, 8000);
+    const msg = store.getEvents(task.id).find((e) => e.kind === 'user' && e.text.includes('do step 1'));
+    assert.ok(msg && msg.kind === 'user' && msg.uuid && msg.queued !== true);
+
+    const r = await rewind(task.id, msg.id, { conversation: false, code: true });
+    assert.equal(r.text, 'do step 1 and run tests');
+
+    await until('stop-check finished', () => store.getTask(task.id)?.judgingStop === undefined, 9000);
+    const now = store.getTask(task.id);
+    assert.ok(now);
+    assert.equal(now.status, 'input');
+    assert.equal(now.pending, 'reply');
+    assert.equal(isRunning(task.id), false);
+    assert.ok(store.getEvents(task.id).some((e) => e.kind === 'status' && /Restored the code to before/.test(e.text)));
     process.exit(0);
   `);
 });

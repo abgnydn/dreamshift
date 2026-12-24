@@ -6787,8 +6787,16 @@ async function judgeStop(taskId: string, resumedAt?: number, quietBack?: AnswerS
   });
   // The judge can take minutes. Meanwhile the person may have archived, stopped, rewound, replied or deleted the task,
   // or another turn started (a workflow run, a system message): that state wins over the orchestrator.
-  const after = getTask(taskId);
-  if (!after || after.status === 'archived' || running.has(taskId) || placing.has(taskId) || placeStarts.has(taskId) || rewinding.has(taskId)) return;
+  let after = getTask(taskId);
+  if (!after || after.status === 'archived' || running.has(taskId) || placing.has(taskId) || placeStarts.has(taskId)) return;
+  if (rewinding.has(taskId)) {
+    // The person is rewinding while the check ran: wait for it. One that worked set the task itself (below); one
+    // that failed applied no rewind, so the check goes on with the task state as it is now (including a Stop the
+    // rewind itself triggered).
+    await rewinding.get(taskId)?.catch(() => {});
+    after = getTask(taskId);
+    if (!after || after.status === 'archived' || running.has(taskId) || placing.has(taskId) || placeStarts.has(taskId)) return;
+  }
   if ((stoppedAt.get(taskId) ?? 0) >= judgeStarted) {
     if (after.status === 'working') {
       stoppedRow(taskId);
@@ -7557,10 +7565,12 @@ export async function rewind(taskId: string, eventId: string, opts: { code: bool
   const p = doRewind(taskId, eventId, opts);
   rewinding.set(taskId, p);
   try {
-    return await p;
+    const r = await p;
+    // A rewind that failed (the agent did not stop, no checkpoint, …) applied no rewind: it is not the person's act.
+    rewoundAt.set(taskId, Date.now());
+    return r;
   } finally {
     rewinding.delete(taskId);
-    rewoundAt.set(taskId, Date.now());
   }
 }
 
