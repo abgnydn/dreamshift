@@ -1097,6 +1097,31 @@ export function closeComputer(person: string | null): Promise<Closed[]> {
 
 type Peer = { id: string; cwd: string; events: ChatEvent[] };
 
+/** Drops one of Dreamshift's own messages (`evId`) from Task.unread and takes its chat row off "Queued". */
+function dropUnreadEvent(taskId: string, evId: string | undefined) {
+  const unread = getTask(taskId)?.unread ?? [];
+  const drop = evId ? unread.filter((m) => m.evIds.includes(evId)) : [];
+  if (!drop.length) return;
+  updateTask(taskId, { unread: unread.filter((m) => !drop.includes(m)) });
+  for (const m of drop) for (const id of m.evIds) patchEvent(taskId, id, { queued: false, sendingNow: false });
+}
+
+/** A Stop by the person during the close move: the chat stays stopped, the closing note no longer waits, and held
+ *  messages from before the Stop wait as Queued while those sent after it start on the server. */
+function settleCloseStop(taskId: string, noteId: string | undefined, held: Start[]): Start[] {
+  const stopAt = stoppedAt.get(taskId) ?? 0;
+  const at = new Map(getEvents(taskId).map((e) => [e.id, e.at]));
+  const after = held.filter((h) => h.evIds.some((id) => (at.get(id) ?? 0) >= stopAt));
+  keepUnread(taskId, held.filter((h) => !after.includes(h)).map((h) => ({ text: h.text, evIds: h.evIds })));
+  dropUnreadEvent(taskId, noteId);
+  const cur = getTask(taskId);
+  if (cur?.status !== 'archived' && cur?.pending !== 'stopped') {
+    stoppedRow(taskId);
+    updateTask(taskId, { status: 'input', pending: 'stopped' });
+  }
+  return after;
+}
+
 async function closeOne(taskId: string, person: string | null, peers: Peer[]): Promise<Closed> {
   const t0 = getTask(taskId)!;
   const title = t0.title;
@@ -1110,26 +1135,13 @@ async function closeOne(taskId: string, person: string | null, peers: Peer[]): P
   let stopped = false;
   let moved = false;
   let wip: WipAt[] = [];
-  // A Stop by the person while the computer closes wins: the chat moves stopped and starts nothing on the server
-  // (closeOne's own stop when the time is up is not the person's).
-  const stopsBefore = stopCount.get(taskId) ?? 0;
-  let ownStops = 0;
-  const stopByPerson = () => working && (stopCount.get(taskId) ?? 0) > stopsBefore + ownStops;
-  let stoppedByPerson = false;
-  // The closing note's chat event: its message for the agent waits in Task.unread no more once the person stopped.
-  let noteId: string | undefined;
-  // The closing note never reached the agent: it is not a message of the person's and does not wait in Task.unread.
-  const dropNote = () => {
-    const id = noteId;
-    if (!id) return;
-    const unread = getTask(taskId)?.unread ?? [];
-    const drop = unread.filter((m) => m.evIds.includes(id));
-    if (!drop.length) return;
-    updateTask(taskId, { unread: unread.filter((m) => !drop.includes(m)) });
-    for (const m of drop) for (const evId of m.evIds) patchEvent(taskId, evId, { queued: false, sendingNow: false });
-  };
-  // The turns that start on the server once the task moved: the held messages (after a Stop, only those sent after it).
+  // The turns that start on the server once the task moved (after a Stop by the person, only those sent after it).
   let starting: Start[] = [];
+  // The closing note's chat event: after a Stop it is neither queued nor started (it is Dreamshift's own message).
+  let noteId: string | undefined;
+  // A Stop by the person during the close wait wins: closeOne's own stop at the time limit is not the person's.
+  const stop0 = stopCount.get(taskId) ?? 0;
+  const personStopped = () => working && (stopCount.get(taskId) ?? 0) > stop0 + (stopped ? 1 : 0);
   // Until the turn's end is settled too (settleTurn clears `busy`), so it starts nothing on the computer.
   const live = () => running.has(taskId) || !!getTask(taskId)?.busy;
   try {
@@ -1139,11 +1151,10 @@ async function closeOne(taskId: string, person: string | null, peers: Peer[]): P
       noteId = getEvents(taskId).findLast((e) => e.kind === 'user' && e.by === 'system' && e.text === note)?.id;
       const end = Date.now() + CLOSE_WAIT_MS;
       // A Stop by the person ends the wait at once.
-      while (live() && Date.now() < end && !stopByPerson()) await wait(500);
+      while (live() && Date.now() < end && !personStopped()) await wait(500);
       if (live()) {
-        if (!stopByPerson()) {
+        if (!personStopped()) {
           stopped = true;
-          ownStops++;
           stop(taskId);
         }
         const hard = Date.now() + 30_000;
@@ -1151,12 +1162,11 @@ async function closeOne(taskId: string, person: string | null, peers: Peer[]): P
       }
     }
     if (live()) {
-      if (stopByPerson()) {
-        // The person stopped it, but its session there did not end: it keeps its place and stays stopped (the
+      if (personStopped()) {
+        // Stopped by the person, but its session there did not end: it keeps its place and stays stopped (the
         // session's end writes the Stopped row, as after any Stop).
-        dropNote();
-        const cur = getTask(taskId);
-        if (cur && cur.status !== 'archived') updateTask(taskId, { status: 'input', pending: 'stopped' });
+        dropUnreadEvent(taskId, noteId);
+        if (getTask(taskId)?.status !== 'archived') updateTask(taskId, { status: 'input', pending: 'stopped' });
         return { taskId, title, working, stopped: false, moved, wip };
       }
       // The session would not end: it keeps its place, and the person sees why.
@@ -1187,30 +1197,14 @@ async function closeOne(taskId: string, person: string | null, peers: Peer[]): P
     failoverTimers.delete(taskId);
     updateTask(taskId, { place: undefined, macWait: null });
     moved = true;
-    if (stopByPerson()) stoppedByPerson = true;
-    if (stoppedByPerson) stopped = false;
-    // The closing note is Dreamshift's own: it starts no turn when the person stopped the chat (its event stays).
+    const byPerson = personStopped();
+    if (byPerson) stopped = false;
+    // The closing note is Dreamshift's own: it starts no turn after a Stop (its event stays).
     const held = (closingHeld.get(taskId) ?? []).filter((h) => !(noteId && h.evIds.includes(noteId)));
     closingHeld.delete(taskId);
-    if (stoppedByPerson) {
-      // Messages sent after the Stop start a turn on the server; the ones that came before it wait as Queued messages.
-      const stopAt = stoppedAt.get(taskId) ?? 0;
-      const at = new Map(getEvents(taskId).map((e) => [e.id, e.at]));
-      const after = held.filter((h) => h.evIds.some((id) => (at.get(id) ?? 0) >= stopAt));
-      const before = held.filter((h) => !after.includes(h));
-      if (before.length) keepUnread(taskId, before.map((h) => ({ text: h.text, evIds: h.evIds })));
-      starting = after;
-      dropNote();
-      const cur = getTask(taskId);
-      if (cur && cur.status !== 'archived' && cur.pending !== 'stopped') {
-        stoppedRow(taskId);
-        updateTask(taskId, { status: 'input', pending: 'stopped' });
-      }
-    } else {
-      starting = held;
-    }
+    starting = byPerson ? settleCloseStop(taskId, noteId, held) : held;
     const line = wipLines(wip);
-    const goesOn = (working && !stoppedByPerson) || starting.length > 0;
+    const goesOn = (working && !byPerson) || starting.length > 0;
     activity(taskId, 'place', `Moved to ${server}: ${name} is closing the computer`);
     addEvent(taskId, { kind: 'status', text: `${name} is closing the computer, so this chat moved to ${server}.${stopped ? ' Its step there did not end within a minute and was stopped.' : ''}${line ? ` ${line}` : ''}${goesOn ? ' It goes on here now.' : ''}` });
   } finally {
@@ -1219,8 +1213,8 @@ async function closeOne(taskId: string, person: string | null, peers: Peer[]): P
   // On the server now: the continue note for a task that was working, with what came meanwhile. After a Stop by the
   // person the chat stays stopped and starts nothing (only messages sent after the Stop start a turn).
   const now = getTask(taskId);
-  if (now && now.status !== 'archived' && !running.has(taskId) && (starting.length || (working && !stoppedByPerson))) {
-    const note = working && !stoppedByPerson ? continueNote(name, server, wipLines(wip), stopped) : '';
+  if (now && now.status !== 'archived' && !running.has(taskId) && (starting.length || (working && !personStopped()))) {
+    const note = working && !personStopped() ? continueNote(name, server, wipLines(wip), stopped) : '';
     const noteEv = note ? addEvent(taskId, { kind: 'user', text: note, by: 'system', mode: 'continue', resume: true }) : null;
     const text = [note, ...starting.map((h) => h.text)].filter(Boolean).join('\n\n');
     const last = starting[starting.length - 1];
