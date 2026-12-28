@@ -253,6 +253,8 @@ function moveTask(task: Task, from: string, to: string, ctx: Ctx | null): string
   // owner approves optimization themselves.
   const goals = metrics(task.bot);
   const clearGoals = goals.some((g) => g.remaining > 0 || g.paused);
+  // Waiting messages no session read (Task.unread) belonged to the old owner: keep them in chat, but never run as the new owner.
+  const unread = task.unread ?? [];
   updateTask(task.id, {
     owner: to,
     cwd,
@@ -275,10 +277,12 @@ function moveTask(task: Task, from: string, to: string, ctx: Ctx | null): string
     // reminder itself stays (the task only comes back to Needs input).
     remindThen: null,
     undo: undefined,
+    unread: [],
     ...(clearGoals ? { bot: { ...task.bot!, ...metricFields(goals.map((g) => ({ ...g, remaining: 0, paused: false }))) } } : {}),
     ...(jobs?.length ? { workflow: { jobs: jobs.map((j) => (j.paused ? j : { ...j, paused: at })) } } : {}),
     ...(archived ? { status: 'input' as const, pending: 'reply' as const, remindAt: null } : {}),
   });
+  for (const m of unread) for (const id of m.evIds) patchEvent(task.id, id, { queued: false, sendingNow: false });
   // The open to-dos of its done cards go with it to the new owner (a to-do someone else took stays theirs).
   moveCardTodos(task.id, from, to);
   syncOfferCard(task.id);

@@ -691,3 +691,60 @@ test('End Bot clears an open handover offer and closes its card; Undo brings bac
   assert.equal(store.getTask(t.id)!.ownerOffer, null, 'Undo does not restore the offer');
   assert.equal(store.getTask(t.id)!.workflow?.jobs.length, 1, 'Undo brings back the kept routine');
 });
+
+test('handover drops waiting unread messages so they do not run as the new owner', async () => {
+  const wait = (t: { id: string }, text: string) => {
+    const ev = store.addEvent(t.id, { kind: 'user', text, by: 'person', mode: 'wait', queued: true, sendingNow: true });
+    store.updateTask(t.id, { status: 'input', pending: 'stopped', unread: [{ text, evIds: [ev.id] }] });
+    return ev.id;
+  };
+  const event = (taskId: string, id: string) => store.getEvents(taskId).find((x) => x.id === id) as unknown as { queued?: boolean; sendingNow?: boolean; hidden?: string; text: string };
+  const t = store.createTask({ prompt: 'x', cwd: path.join(dir, 'home', 'td-ann', 'Source'), model: 'opus', owner: 'ann' });
+  const evId = wait(t, 'secret old-owner request');
+  // Regular task: cleared, history stays visible and no longer "Queued".
+  assert.equal((await offerTask(ctx('ann'), t.id, 'bob')).status, 200);
+  assert.equal((await take(ctx('bob'), t.id)).status, 200);
+  const now = store.getTask(t.id)!;
+  assert.equal(now.owner, 'bob');
+  assert.deepEqual(now.unread, []);
+  const e = event(t.id, evId);
+  assert.equal(e.queued, false);
+  assert.equal(e.sendingNow, false);
+  assert.equal(e.hidden, undefined);
+  assert.equal(e.text, 'secret old-owner request');
+  // An unrelated task keeps its waiting message.
+  const other = store.createTask({ prompt: 'y', cwd: path.join(dir, 'home', 'td-ann', 'Source'), model: 'opus', owner: 'ann' });
+  const otherEv = wait(other, 'other chat');
+  // Declining the offer changes nothing.
+  const declined = store.createTask({ prompt: 'z', cwd: path.join(dir, 'home', 'td-ann', 'Source'), model: 'opus', owner: 'ann' });
+  const declinedEv = wait(declined, 'declined chat');
+  assert.equal((await offerTask(ctx('ann'), declined.id, 'bob')).status, 200);
+  assert.equal((await take(ctx('bob'), declined.id, true)).status, 200);
+  assert.equal(store.getTask(declined.id)!.unread?.length, 1);
+  assert.equal(event(declined.id, declinedEv).queued, true);
+  assert.equal(store.getTask(other.id)!.unread?.length, 1);
+  assert.equal(event(other.id, otherEv).queued, true);
+  // Taken while the old owner's turn still works: the wait clears only when the task moves at the end of that turn.
+  const active = store.createTask({ prompt: 'a', cwd: path.join(dir, 'home', 'td-ann', 'Source'), model: 'opus', owner: 'ann' });
+  const activeEv = wait(active, 'active chat');
+  store.updateTask(active.id, { busy: true });
+  assert.equal((await offerTask(ctx('ann'), active.id, 'bob')).status, 200);
+  const taken = await take(ctx('bob'), active.id);
+  assert.equal(taken.status, 200, JSON.stringify(taken.body));
+  assert.equal(store.getTask(active.id)!.owner, 'ann');
+  assert.equal(store.getTask(active.id)!.unread?.length, 1);
+  store.updateTask(active.id, { busy: false });
+  const { afterTurnHandover } = await import('./handover.ts');
+  afterTurnHandover(active.id);
+  assert.equal(store.getTask(active.id)!.owner, 'bob');
+  assert.deepEqual(store.getTask(active.id)!.unread, []);
+  assert.equal(event(active.id, activeEv).queued, false);
+  // A Bot taken over drops its waiting message too.
+  const b = bot();
+  const botEv = wait(b, 'bot waiting chat');
+  assert.equal((await offer(ctx('ann'), b.id, 'bob')).status, 200);
+  assert.equal((await take(ctx('bob'), b.id)).status, 200);
+  assert.equal(store.getTask(b.id)!.owner, 'bob');
+  assert.deepEqual(store.getTask(b.id)!.unread, []);
+  assert.equal(event(b.id, botEv).queued, false);
+});
